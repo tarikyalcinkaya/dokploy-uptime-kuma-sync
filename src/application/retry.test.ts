@@ -3,7 +3,7 @@ import { describe, it } from 'node:test'
 import type { Heartbeat, IHeartbeatSink } from '../domain/ports.js'
 import type { ILogger } from './logger.js'
 import type { ReconcileReportDto } from './reconcile-report.js'
-import { NO_RETRY, type RetryPolicy, withRetries } from './retry.js'
+import { NO_RETRY, RetryAbortedError, type RetryPolicy, withRetries } from './retry.js'
 import { runMonitoredCycle } from './run-monitored-cycle.js'
 
 const report: ReconcileReportDto = {
@@ -52,7 +52,10 @@ const policy = (overrides: Partial<RetryPolicy> = {}) => {
       slept.push(seconds)
     },
     isAborted: () => false,
-    onRetry: (attempt) => retried.push(attempt),
+    isRetryable: () => true,
+    onRetry: (attempt) => {
+      retried.push(attempt)
+    },
     ...overrides,
   }
   return { policy: value, slept, retried }
@@ -99,15 +102,32 @@ describe('withRetries', () => {
       },
       isAborted: () => aborted,
     })
-    await assert.rejects(withRetries(work, p), /\(1\)/)
+    await assert.rejects(
+      withRetries(work, p),
+      (error) => error instanceof RetryAbortedError && /\(1\)/.test(String(error.lastError)),
+    )
     assert.equal(calls(), 1)
   })
 
   it('does not wait when shutdown was requested before the retry', async () => {
     const { work } = failingTimes(99)
     const { policy: p, slept } = policy({ isAborted: () => true })
-    await assert.rejects(withRetries(work, p), /\(1\)/)
+    await assert.rejects(withRetries(work, p), RetryAbortedError)
     assert.deepEqual(slept, [])
+  })
+
+  it('rethrows an error the policy does not retry at once', async () => {
+    const { work, calls } = failingTimes(99)
+    const { policy: p, slept } = policy({ isRetryable: () => false })
+    await assert.rejects(withRetries(work, p), /\(1\)/)
+    assert.equal(calls(), 1)
+    assert.deepEqual(slept, [])
+  })
+
+  it('rethrows the last error when the stop comes with the final attempt', async () => {
+    const { work } = failingTimes(99)
+    const { policy: p } = policy({ attempts: 1, isAborted: () => true })
+    await assert.rejects(withRetries(work, p), /\(1\)/)
   })
 })
 
@@ -135,5 +155,16 @@ describe('withRetries inside runMonitoredCycle', () => {
       heartbeat.sent.map(({ status, message }) => [status, message]),
       [['down', 'getaddrinfo ENOTFOUND dokploy-postgres (3)']],
     )
+  })
+
+  it('sends no heartbeat when the retry was stopped by shutdown', async () => {
+    const heartbeat = new RecordingSink()
+    const { work } = failingTimes(99)
+    const { policy: p } = policy({ isAborted: () => true })
+    await assert.rejects(
+      runMonitoredCycle(false, { heartbeat, logger }, () => withRetries(work, p)),
+      RetryAbortedError,
+    )
+    assert.deepEqual(heartbeat.sent, [])
   })
 })

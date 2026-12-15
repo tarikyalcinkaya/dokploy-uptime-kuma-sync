@@ -1,8 +1,12 @@
 import type { ILogger } from './application/logger.js'
 import { runMonitoredCycle } from './application/run-monitored-cycle.js'
-import { reconcileMonitors, type ReconcileMonitorsInput } from './application/reconcile-monitors.js'
+import {
+  GuardViolationError,
+  reconcileMonitors,
+  type ReconcileMonitorsInput,
+} from './application/reconcile-monitors.js'
 import type { ReconcileReportDto } from './application/reconcile-report.js'
-import { NO_RETRY, type RetryPolicy, withRetries } from './application/retry.js'
+import { NO_RETRY, RetryAbortedError, type RetryPolicy, withRetries } from './application/retry.js'
 import { type Config, loadConfig, toExclusions } from './infrastructure/config.js'
 import { closeDokploy, connectDokploy } from './infrastructure/dokploy/postgres-client.js'
 import { PostgresDomainSource } from './infrastructure/dokploy/postgres-domain-source.js'
@@ -96,12 +100,17 @@ const cycle = (
     () => withRetries(() => attempt(config, logger), retry),
   )
 
-const startupRetry = (logger: ILogger, signal: AbortSignal): RetryPolicy => ({
+const startupRetry = (
+  logger: ILogger,
+  signal: AbortSignal,
+  reportAlive: () => Promise<void>,
+): RetryPolicy => ({
   attempts: STARTUP_ATTEMPTS,
   delaySeconds: STARTUP_RETRY_SECONDS,
   sleep: (seconds) => sleep(seconds, signal),
   isAborted: () => signal.aborted,
-  onRetry: (attemptNumber, error) => {
+  isRetryable: (error) => !(error instanceof GuardViolationError),
+  onRetry: async (attemptNumber, error) => {
     logger.warn(
       {
         err: errorMessage(error),
@@ -111,6 +120,7 @@ const startupRetry = (logger: ILogger, signal: AbortSignal): RetryPolicy => ({
       },
       'first cycle failed, retrying',
     )
+    await reportAlive()
   },
 })
 
@@ -150,8 +160,16 @@ const main = async (): Promise<void> => {
   let isFirstCycle = true
   while (!controller.signal.aborted) {
     try {
-      await cycle(config, logger, isFirstCycle ? startupRetry(logger, controller.signal) : NO_RETRY)
+      await cycle(
+        config,
+        logger,
+        isFirstCycle ? startupRetry(logger, controller.signal, reportAlive) : NO_RETRY,
+      )
     } catch (error) {
+      if (error instanceof RetryAbortedError) {
+        logger.info({ err: errorMessage(error.lastError) }, 'stopped during the first-cycle retry')
+        break
+      }
       // Kuma or Postgres being briefly unreachable is expected; the next cycle starts from scratch.
       logger.error({ err: errorMessage(error) }, 'cycle failed')
     }

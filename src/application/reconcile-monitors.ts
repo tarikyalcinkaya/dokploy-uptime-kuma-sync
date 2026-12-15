@@ -19,6 +19,10 @@ import type { ILogger } from './logger.js'
 import { logDryRun, logPlanSummary } from './plan-report.js'
 import { type ReconcileReportDto, toReconcileReport } from './reconcile-report.js'
 
+export class GuardViolationError extends Error {
+  override name = 'GuardViolationError'
+}
+
 export interface ReconcileMonitorsInput {
   isDryRun: boolean
   onRemove: RemovalAction
@@ -143,7 +147,7 @@ export const reconcileMonitors = async (
 
   const violation = findGuardViolation(plan, input.maxRetireRatio)
   if (violation) {
-    throw new Error(violation)
+    throw new GuardViolationError(violation)
   }
 
   if (input.isDryRun) {
