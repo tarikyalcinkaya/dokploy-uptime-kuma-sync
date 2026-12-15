@@ -10,3 +10,7 @@ export const HEARTBEAT_TIMEOUT_MS = 10_000
 export const DB_TIMEOUT_SECONDS = 10
 
 export const DB_STATEMENT_TIMEOUT_MS = 15_000
+
+export const STARTUP_ATTEMPTS = 10
+
+export const STARTUP_RETRY_SECONDS = 30

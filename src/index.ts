@@ -1,6 +1,8 @@
 import type { ILogger } from './application/logger.js'
 import { runMonitoredCycle } from './application/run-monitored-cycle.js'
 import { reconcileMonitors, type ReconcileMonitorsInput } from './application/reconcile-monitors.js'
+import type { ReconcileReportDto } from './application/reconcile-report.js'
+import { NO_RETRY, type RetryPolicy, withRetries } from './application/retry.js'
 import { type Config, loadConfig, toExclusions } from './infrastructure/config.js'
 import { closeDokploy, connectDokploy } from './infrastructure/dokploy/postgres-client.js'
 import { PostgresDomainSource } from './infrastructure/dokploy/postgres-domain-source.js'
@@ -14,6 +16,7 @@ import {
 } from './infrastructure/kuma/kuma-monitors.js'
 import { KumaSession } from './infrastructure/kuma/kuma-session.js'
 import { createLogger } from './infrastructure/logger.js'
+import { STARTUP_ATTEMPTS, STARTUP_RETRY_SECONDS } from './infrastructure/timeouts.js'
 import { errorMessage } from './shared/errors.js'
 
 const MILLISECONDS_PER_SECOND = 1000
@@ -51,7 +54,7 @@ const toReconcileInput = (config: Config): ReconcileMonitorsInput => ({
 
 // Kuma pushes the monitor list once per session, so a fresh connection per cycle is what keeps
 // the view current — cheaper than tracking incremental updates and impossible to get stale.
-const cycle = async (config: Config, logger: ILogger): Promise<void> => {
+const attempt = async (config: Config, logger: ILogger): Promise<ReconcileReportDto> => {
   const session = new KumaSession(
     {
       url: config.KUMA_URL,
@@ -63,30 +66,53 @@ const cycle = async (config: Config, logger: ILogger): Promise<void> => {
   )
 
   try {
-    await runMonitoredCycle(
-      config.DRY_RUN,
-      { heartbeat: new PushHeartbeatSink(config.KUMA_PUSH_URL, logger), logger },
-      async () => {
-        await session.open()
-        const sql = connectDokploy(config.DATABASE_URL)
-        try {
-          return await reconcileMonitors(toReconcileInput(config), {
-            domains: new PostgresDomainSource(sql),
-            monitorReader: new KumaMonitorReader(session),
-            monitorWriter: new KumaMonitorWriter(session),
-            monitorLifecycle: new KumaMonitorLifecycle(session),
-            groupWriter: new KumaGroupWriter(session),
-            logger,
-          })
-        } finally {
-          await closeDokploy(sql)
-        }
-      },
-    )
+    await session.open()
+    const sql = connectDokploy(config.DATABASE_URL)
+    try {
+      return await reconcileMonitors(toReconcileInput(config), {
+        domains: new PostgresDomainSource(sql),
+        monitorReader: new KumaMonitorReader(session),
+        monitorWriter: new KumaMonitorWriter(session),
+        monitorLifecycle: new KumaMonitorLifecycle(session),
+        groupWriter: new KumaGroupWriter(session),
+        logger,
+      })
+    } finally {
+      await closeDokploy(sql)
+    }
   } finally {
     session.close()
   }
 }
+
+const cycle = (
+  config: Config,
+  logger: ILogger,
+  retry: RetryPolicy = NO_RETRY,
+): Promise<ReconcileReportDto> =>
+  runMonitoredCycle(
+    config.DRY_RUN,
+    { heartbeat: new PushHeartbeatSink(config.KUMA_PUSH_URL, logger), logger },
+    () => withRetries(() => attempt(config, logger), retry),
+  )
+
+const startupRetry = (logger: ILogger, signal: AbortSignal): RetryPolicy => ({
+  attempts: STARTUP_ATTEMPTS,
+  delaySeconds: STARTUP_RETRY_SECONDS,
+  sleep: (seconds) => sleep(seconds, signal),
+  isAborted: () => signal.aborted,
+  onRetry: (attemptNumber, error) => {
+    logger.warn(
+      {
+        err: errorMessage(error),
+        attempt: attemptNumber,
+        of: STARTUP_ATTEMPTS,
+        retryInSeconds: STARTUP_RETRY_SECONDS,
+      },
+      'first cycle failed, retrying',
+    )
+  },
+})
 
 const main = async (): Promise<void> => {
   const config = loadConfig()
@@ -121,13 +147,15 @@ const main = async (): Promise<void> => {
     })
   await reportAlive()
 
+  let isFirstCycle = true
   while (!controller.signal.aborted) {
     try {
-      await cycle(config, logger)
+      await cycle(config, logger, isFirstCycle ? startupRetry(logger, controller.signal) : NO_RETRY)
     } catch (error) {
       // Kuma or Postgres being briefly unreachable is expected; the next cycle starts from scratch.
       logger.error({ err: errorMessage(error) }, 'cycle failed')
     }
+    isFirstCycle = false
     await reportAlive()
 
     if (controller.signal.aborted) {
