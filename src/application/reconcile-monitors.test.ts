@@ -11,7 +11,11 @@ import type {
   IMonitorWriter,
 } from '../domain/ports.js'
 import type { ILogger } from './logger.js'
-import { type ReconcileMonitorsInput, reconcileMonitors } from './reconcile-monitors.js'
+import {
+  GuardViolationError,
+  type ReconcileMonitorsInput,
+  reconcileMonitors,
+} from './reconcile-monitors.js'
 
 type Call = [method: string, ...args: unknown[]]
 
@@ -153,7 +157,10 @@ const run = (
 describe('reconcileMonitors', () => {
   it('writes nothing when Dokploy returns zero domains', async () => {
     const kuma = new FakeKuma([managed(1, 'a'), managed(2, 'b')])
-    await assert.rejects(run(kuma, []), /zero domains/)
+    await assert.rejects(
+      run(kuma, []),
+      (error) => error instanceof GuardViolationError && /zero domains/.test(error.message),
+    )
     assert.deepEqual(kuma.calls, [])
   })
 

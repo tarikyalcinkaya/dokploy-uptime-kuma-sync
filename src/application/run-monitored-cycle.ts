@@ -2,6 +2,7 @@ import { errorMessage } from '../shared/errors.js'
 import type { IHeartbeatSink } from '../domain/ports.js'
 import type { ILogger } from './logger.js'
 import { type ReconcileReportDto, summariseReport } from './reconcile-report.js'
+import { RetryAbortedError } from './retry.js'
 
 export interface MonitoredCycleDeps {
   heartbeat: IHeartbeatSink
@@ -34,7 +35,7 @@ export const runMonitoredCycle = async (
     return result
   } catch (error) {
     // Reporting actively beats waiting for Kuma's push timeout, which still covers a Kuma outage.
-    if (shouldReport) {
+    if (shouldReport && !(error instanceof RetryAbortedError)) {
       await heartbeat.send({
         status: 'down',
         message: errorMessage(error),
