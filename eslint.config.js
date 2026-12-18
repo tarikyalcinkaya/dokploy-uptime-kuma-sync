@@ -34,6 +34,7 @@ export default tseslint.config(
   {
     files: testFiles,
     rules: {
+      // B-16: port fakes implement async interfaces without awaiting anything
       '@typescript-eslint/require-await': 'off',
       '@typescript-eslint/no-floating-promises': [
         'error',
